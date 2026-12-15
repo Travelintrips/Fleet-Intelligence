@@ -314,18 +314,30 @@ export async function runFleetAutoReminderSweep(): Promise<FleetReminderSweepRes
     const retryBackoffMs = row.last_error?.startsWith('WA Fleet belum siap') ? 5 * 60 * 1000 : 30 * 60 * 1000;
     if (lastAttemptMs && Date.now() - lastAttemptMs < retryBackoffMs) continue;
 
-    // Fresh Gojek export is mandatory for scheduled WA reminders.
+    // A fresh driver snapshot alone cannot prove the H-1 transactions were imported.
+    // Fail closed when the H-1 report is missing, partial, or belongs to another company.
     const freshSync = await pool.query<{ id: string }>(
-      `SELECT id FROM public.fleet_gojek_sync_jobs
-        WHERE company_id=$1 AND status='succeeded'
-          AND (finished_at AT TIME ZONE 'Asia/Jakarta')::date =
+      `SELECT j.id FROM public.fleet_gojek_sync_jobs j
+        WHERE j.company_id=$1 AND j.status='succeeded'
+          AND j.result->>'exportType'='driver_snapshot'
+          AND (j.finished_at AT TIME ZONE 'Asia/Jakarta')::date =
               (NOW() AT TIME ZONE 'Asia/Jakarta')::date
-        ORDER BY finished_at DESC LIMIT 1`,
+          AND EXISTS (
+            SELECT 1 FROM public.fleet_reports r
+            JOIN public.fleet_transactions t ON t.report_id=r.id AND t.company_id=r.company_id
+            WHERE r.company_id=$1 AND r.report_type='gojek_driver'
+              AND r.status='done' AND r.error_count=0 AND r.row_count>0
+              AND (r.created_at AT TIME ZONE 'Asia/Jakarta')::date =
+                  (NOW() AT TIME ZONE 'Asia/Jakarta')::date
+              AND t.transaction_date::date =
+                  (NOW() AT TIME ZONE 'Asia/Jakarta')::date - 1
+          )
+        ORDER BY j.finished_at DESC LIMIT 1`,
       [companyId],
     );
     if (!freshSync.rowCount) {
       await updateWorkerState(companyId, {
-        error: 'Reminder ditunda: sinkronisasi Gojek hari ini belum berhasil. Tidak mengirim dengan data lama.',
+        error: 'Reminder ditunda: snapshot driver hari ini atau transaksi Gojek H-1 belum terverifikasi lengkap. Tidak mengirim dengan data lama.',
       });
       continue;
     }

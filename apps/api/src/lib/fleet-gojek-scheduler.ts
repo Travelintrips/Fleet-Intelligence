@@ -1,7 +1,7 @@
 import { pool } from "./db";
 
 /**
- * Enqueue once per Jakarta date after 01:00 WIB, for companies that opted into
+ * Enqueue after 01:00 WIB per Jakarta date (up to three attempts, 30-minute failed-job cooldown), for companies that opted into
  * automatic Fleet reminders. The database advisory lock prevents duplicate jobs
  * across multiple API instances/restarts.
  */
@@ -27,10 +27,15 @@ export async function runFleetGojekScheduledSyncSweep(): Promise<number[]> {
       const result = await client.query<{id:string}>(`
         INSERT INTO public.fleet_gojek_sync_jobs(company_id,requested_by,status)
         SELECT $1,$2,'pending'
-        WHERE NOT EXISTS(
+        WHERE NOT EXISTS (
           SELECT 1 FROM public.fleet_gojek_sync_jobs
           WHERE company_id=$1 AND requested_by=$2
-        ) AND NOT EXISTS(
+            AND (status IS DISTINCT FROM 'failed' OR finished_at IS NULL
+              OR finished_at > NOW() - INTERVAL '30 minutes')
+        ) AND (
+          SELECT COUNT(*) FROM public.fleet_gojek_sync_jobs
+          WHERE company_id=$1 AND requested_by=$2
+        ) < 3 AND NOT EXISTS(
           SELECT 1 FROM public.fleet_gojek_sync_jobs
           WHERE company_id=$1 AND status IN ('pending','running')
         )
@@ -53,7 +58,12 @@ export async function runFleetGojekScheduledSyncSweep(): Promise<number[]> {
         AND NOT EXISTS (
           SELECT 1 FROM public.fleet_gojek_sync_jobs
           WHERE company_id=$1 AND requested_by=$2
-        )
+            AND (status IS DISTINCT FROM 'failed' OR finished_at IS NULL
+              OR finished_at > NOW() - INTERVAL '30 minutes')
+        ) AND (
+          SELECT COUNT(*) FROM public.fleet_gojek_sync_jobs
+          WHERE company_id=$1 AND requested_by=$2
+        ) < 3
         AND NOT EXISTS (
           SELECT 1 FROM public.fleet_gojek_sync_jobs
           WHERE company_id=$1 AND status IN ('pending','running')
