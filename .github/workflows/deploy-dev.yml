@@ -2,6 +2,11 @@ name: Deploy Fleet DEV
 
 on:
   workflow_dispatch:
+    inputs:
+      candidate_sha:
+        description: 'Exact 40-character commit SHA to deploy to Fleet DEV'
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -14,7 +19,17 @@ jobs:
   validate:
     runs-on: ubuntu-latest
     steps:
+      - name: Validate pinned candidate
+        env:
+          EXPECTED_SHA: ${{ inputs.candidate_sha }}
+          CANDIDATE_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          [[ "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$EXPECTED_SHA" = "$CANDIDATE_SHA"
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
@@ -22,6 +37,10 @@ jobs:
         run: npm install --ignore-scripts --package-lock=false
       - name: Typecheck
         run: npm run typecheck
+      - name: Test
+        run: npm run test
+      - name: Verify isolated database
+        run: npm run test:diva-db
       - name: Build
         run: npm run build
       - name: Docker build API
@@ -40,6 +59,7 @@ jobs:
       SSH_PRIVATE_KEY: ${{ secrets.HOSTINGER_SSH_PRIVATE_KEY }}
       SSH_KNOWN_HOSTS: ${{ secrets.HOSTINGER_SSH_KNOWN_HOSTS }}
       DEPLOY_PATH: ${{ secrets.FLEET_DEV_DEPLOY_PATH }}
+      CANDIDATE_SHA: ${{ github.sha }}
     steps:
       - name: Validate deploy secrets
         shell: bash
@@ -53,6 +73,9 @@ jobs:
           done
           [[ "$SSH_PORT" =~ ^[0-9]+$ ]]
           [[ "$DEPLOY_PATH" =~ ^/[A-Za-z0-9._/-]+$ ]]
+          [[ "$CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          # Fail closed unless the dedicated DEV target uses the documented path.
+          test "$DEPLOY_PATH" = "/opt/fleet-intelligence-dev"
 
       - name: Configure SSH
         shell: bash
@@ -68,21 +91,23 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          ssh -p "$SSH_PORT" "$SSH_USER@$SSH_HOST" "DEPLOY_PATH='$DEPLOY_PATH' bash -s" <<'REMOTE'
+          ssh -p "$SSH_PORT" "$SSH_USER@$SSH_HOST" "DEPLOY_PATH='$DEPLOY_PATH' CANDIDATE_SHA='$CANDIDATE_SHA' bash -s" <<'REMOTE'
           set -euo pipefail
           repo="https://github.com/Travelintrips/Fleet-Intelligence.git"
 
           if [ -d "$DEPLOY_PATH/.git" ]; then
             cd "$DEPLOY_PATH"
-            git fetch --prune origin main
-            git checkout main
-            git reset --hard origin/main
+            git fetch --no-tags "$repo" "$CANDIDATE_SHA"
+            git checkout --detach "$CANDIDATE_SHA"
           else
             mkdir -p "$(dirname "$DEPLOY_PATH")"
-            git clone --branch main --single-branch "$repo" "$DEPLOY_PATH"
+            git clone --no-checkout "$repo" "$DEPLOY_PATH"
             cd "$DEPLOY_PATH"
+            git fetch --no-tags "$repo" "$CANDIDATE_SHA"
+            git checkout --detach "$CANDIDATE_SHA"
           fi
 
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
           if [ ! -f deploy/.env.dev ]; then
             echo "deploy/.env.dev is missing on the server."
             exit 20
